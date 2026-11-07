@@ -127,3 +127,72 @@ URL = {https://isprs-archives.copernicus.org/articles/XLVIII-1-W1-2023/539/2023/
 DOI = {10.5194/isprs-archives-XLVIII-1-W1-2023-539-2023}
 }
 ```
+## Parallel construction and pipeline
+
+The plugin precomputes scan directions and uses OpenMP for ray data preparation
+and point construction in all four output modes. Computation, construction, and
+ROS conversion/publication overlap through bounded queues. By default, ODE queries
+run after releasing the Gazebo physics lock, using persistent worker-private spaces.
+The lock protects copying geometry changes, poses, intensity and sampling time.
+Static mesh vertices are cached; dynamic poses and geometry additions/removals are
+synchronized each frame.
+
+Optional plugin settings:
+
+```xml
+<worker_threads>4</worker_threads>
+<queue_depth>2</queue_depth>
+<parallel_queries>true</parallel_queries>
+<validate_queries>false</validate_queries>
+<profile>true</profile>
+```
+
+Full queues apply backpressure instead of dropping frames. Reusable frame buffers
+are bounded by queue depth. Disabling visualization skips scan-grid construction.
+Headers use simulation sampling time. CustomMsg timebase is the full sampling
+nanosecond timestamp, and per-point timing includes downsampling at the existing
+200,000 samples/second rate. Fields and timestamp units remain unchanged.
+
+After building and sourcing the workspace, run `ctest --output-on-failure` in the
+package build directory for queue tests. Run
+`python3 livox_laser_simulation/tests/pipeline_smoke.py` from this repository for
+an optional headless ROS/Gazebo test of all output formats. It requires local ROS
+ports 11329/11349 and writes temporary logs under `/tmp/mid360-*`.
+
+Private queries support boxes, spheres, cylinders, capsules, planes and triangle
+meshes. Unsupported shapes (such as ODE heightfields) and meshes with custom
+collision callbacks trigger an explicit warning and a full serial-frame fallback.
+A library without `ODE_EXT_mt_collisions` cannot enable private queries; use
+`parallel_queries=false` to retain the original locked ODE path.
+
+`validate_queries=true` computes the reference under the same snapshot lock and
+compares raw distances (tolerance 1e-5 m) and intensities (1e-6). It stops the
+sensor on a mismatch. Disable it for performance measurements. `worker_threads`
+applies to both compute and construct teams; the teams may overlap, so account
+for up to twice that many OpenMP threads when choosing a CPU budget.
+
+Run `python3 livox_laser_simulation/tests/query_validation.py` to check a rotated
+mesh/primitive scene, downsampling, all output formats, dynamic movement,
+model insertion/deletion, world reset and active sensor removal. Run
+`python3 livox_laser_simulation/tests/benchmark.py --baseline-lib /path/to/original/lib`
+to compare an original plugin build with current serial and 1/4-worker private
+query modes. The original build needs matching ROS/Gazebo and protobuf dependencies.
+
+Triangle data is cached for rigid meshes and invalidated on collision replacement,
+mesh-data replacement, triangle-count or shape-scale changes. Arbitrary in-place
+vertex deformation without these changes is not currently tracked.
+
+For model teleports through Gazebo ROS `SetModelState`, pause physics and let an
+in-flight scan finish before changing poses, then resume. That service changes
+poses without the physics mutex used by the snapshot/reference boundary; ordinary
+ODE-driven motion is protected by the physics lock. The validation fixture follows
+this synchronization when issuing teleports. Run
+`python3 livox_laser_simulation/tests/filter_validation.py` for rejected angles,
+scan-pattern wrap, stable compaction and preserved sample offsets.
+
+For compatibility, private queries use the actual MultiRayShape query extent and
+range offset. The existing custom Init leaves these at Gazebo defaults; the
+plugin's configured min/max still filter output coordinates. Thus an out-of-range
+hit can retain its original intensity while producing zero coordinates, as before.
+
+Measured results and verification details: [ODE parallelization validation](docs/BENCHMARK_RESULTS.md).

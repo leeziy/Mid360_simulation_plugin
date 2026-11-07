@@ -5,9 +5,12 @@
 #ifndef SRC_GAZEBO_LIVOX_POINTS_PLUGIN_H
 #define SRC_GAZEBO_LIVOX_POINTS_PLUGIN_H
 #include <ros/node_handle.h>
+#include <mutex>
+#include <atomic>
 #include <tf/transform_broadcaster.h>
 #include <gazebo/plugins/RayPlugin.hh>
 #include "livox_ode_multiray_shape.h"
+#include "ode_query_scene.h"
 
 namespace gazebo {
 struct AviaRotateInfo {
@@ -15,6 +18,8 @@ struct AviaRotateInfo {
     double azimuth;
     double zenith;
     uint8_t line;
+    ignition::math::Vector3d direction;
+    int scanIndex = -1;
 };
 
 
@@ -82,17 +87,19 @@ class LivoxPointsPlugin : public RayPlugin {
         livox_laser_simulation_CUSTOM_MSG = 3,
     };
 
-    void InitializeRays(std::vector<std::pair<int, AviaRotateInfo>>& points_pair,
-                        boost::shared_ptr<physics::LivoxOdeMultiRayShape>& ray_shape);
+    void PrepareScanPattern(std::vector<std::pair<int, AviaRotateInfo>>& points_pair);
 
     void InitializeScan(msgs::LaserScan*& scan);
 
     void SendRosTf(const ignition::math::Pose3d& pose, const std::string& father_frame, const std::string& child_frame);
 
-    void PublishPointCloud(std::vector<std::pair<int, AviaRotateInfo>>& points_pair);
-    void PublishPointCloud2XYZ(std::vector<std::pair<int, AviaRotateInfo>>& points_pair);
-    void PublishLivoxROSDriverCustomMsg(std::vector<std::pair<int, AviaRotateInfo>>& points_pair);
-    void PublishPointCloud2XYZRTLT(std::vector<std::pair<int, AviaRotateInfo>>& points_pair);
+    struct Pipeline;
+    std::unique_ptr<Pipeline> pipeline;
+    event::ConnectionPtr scanConnection, stopConnection;
+    struct CallbackGate { std::mutex mutex; LivoxPointsPlugin* owner = nullptr; std::atomic<bool> shutdown{false}; };
+    std::shared_ptr<CallbackGate> callbackGate;
+    std::atomic<bool> stopping{false};
+    uint64_t nextSequence = 0;
 
     boost::shared_ptr<physics::LivoxOdeMultiRayShape> rayShape;
     gazebo::physics::CollisionPtr laserCollision;
@@ -120,6 +127,11 @@ class LivoxPointsPlugin : public RayPlugin {
     double minDist = 0.1;
 
     bool useInf = true;
+    bool profile = false;
+    int workerThreads = 4;
+    bool parallelQueries = true;
+    bool validateQueries = false;
+    std::unique_ptr<physics::OdeQueryScene> queryScene;
 };
 
 }  // namespace gazebo

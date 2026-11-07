@@ -17,6 +17,13 @@
 #include <ignition/math/Vector3.hh>
 #include <livox_laser_simulation/CustomMsg.h>
 #include <limits>
+#include <chrono>
+#include <thread>
+#include <gazebo/physics/PhysicsIface.hh>
+#include <gazebo/physics/ode/ODEPhysics.hh>
+#include <gazebo/physics/RayShape.hh>
+#include <gazebo/common/Events.hh>
+#include "livox_laser_simulation/bounded_queue.h"
 #include "livox_laser_simulation/csv_reader.hpp"
 #include "livox_laser_simulation/livox_ode_multiray_shape.h"
 #include "livox_laser_simulation/livox_point_xyzrtl.h"
@@ -25,9 +32,173 @@ namespace gazebo {
 
 GZ_REGISTER_SENSOR_PLUGIN(LivoxPointsPlugin)
 
+struct LivoxPointsPlugin::Pipeline {
+    struct Frame {
+        uint64_t sequence = 0;
+        ros::Time stamp;
+        std::vector<std::pair<int, AviaRotateInfo>> pattern;
+        std::vector<double> ranges, intensities;
+        std::unique_ptr<msgs::LaserScanStamped> visual;
+        sensor_msgs::PointCloud legacy;
+        pcl::PointCloud<pcl::PointXYZ> xyz;
+        pcl::PointCloud<pcl::LivoxPointXyzrtlt> livox;
+        livox_laser_simulation::CustomMsg custom;
+    };
+    using FramePtr = std::shared_ptr<Frame>;
+    LivoxPointsPlugin& owner;
+    BoundedQueue<FramePtr> input, output, spare;
+    std::thread builder, publisher;
+
+    Pipeline(LivoxPointsPlugin& plugin, size_t depth)
+        : owner(plugin), input(depth), output(depth), spare(2 * depth + 3) {
+        for (size_t i = 0; i < 2 * depth + 3; ++i) spare.Push(std::make_shared<Frame>());
+        publisher = std::thread([this]{ PublishLoop(); });
+        try { builder = std::thread([this]{ BuildLoop(); }); }
+        catch (...) { output.Close(); publisher.join(); throw; }
+    }
+    ~Pipeline() {
+        input.Close();
+        spare.Close();
+        if (builder.joinable()) builder.join();
+        output.Close();
+        if (publisher.joinable()) publisher.join();
+    }
+    void Failed(const std::exception& error) {
+        ROS_ERROR_STREAM("LiDAR pipeline stopped: " << error.what());
+        owner.stopping = true;
+        input.Close(); output.Close(); spare.Close();
+    }
+    bool Stopping() const {
+        return owner.stopping || (owner.callbackGate && owner.callbackGate->shutdown);
+    }
+    void BuildLoop() {
+        try {
+            FramePtr frame;
+            while (input.Pop(frame)) {
+                if (Stopping()) { spare.Push(std::move(frame)); continue; }
+                const auto begin = std::chrono::steady_clock::now();
+                Build(*frame);
+                if (owner.profile) {
+                    const auto ms = std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - begin).count();
+                    ROS_INFO_STREAM_THROTTLE(1.0, "LiDAR construct ms=" << ms);
+                }
+                if (!output.Push(std::move(frame))) break;
+            }
+        } catch (const std::exception& error) { Failed(error); }
+        output.Close();
+    }
+    void Build(Frame& frame) {
+        std::vector<size_t> selected;
+        selected.reserve(frame.pattern.size());
+        for (size_t i = 0; i < frame.pattern.size(); ++i) {
+            const auto cell = frame.pattern[i].second.scanIndex;
+            if (cell < 0) continue;
+            selected.push_back(i);
+            if (frame.visual) {
+                // Last sample in scan order wins, as in the original serial loop.
+                frame.visual->mutable_scan()->set_ranges(cell, frame.ranges[i]);
+                frame.visual->mutable_scan()->set_intensities(cell, frame.intensities[i]);
+            }
+        }
+        const size_t count = selected.size();
+        switch (owner.publishPointCloudType) {
+            case SENSOR_MSG_POINT_CLOUD: frame.legacy.points.resize(count); break;
+            case SENSOR_MSG_POINT_CLOUD2_POINTXYZ: frame.xyz.resize(count); break;
+            case SENSOR_MSG_POINT_CLOUD2_LIVOXPOINTXYZRTLT: frame.livox.resize(count); break;
+            case livox_laser_simulation_CUSTOM_MSG: frame.custom.points.resize(count); break;
+        }
+#pragma omp parallel for num_threads(owner.workerThreads) schedule(static)
+        for (int64_t j = 0; j < static_cast<int64_t>(count); ++j) {
+            const size_t i = selected[j];
+            const auto& info = frame.pattern[i].second;
+            const auto point = frame.ranges[i] * info.direction;
+            // Derive time from the original sample index, before filtering/downsampling.
+            const uint64_t offset = static_cast<uint64_t>(i) * owner.downSample * 5000ULL;
+            switch (owner.publishPointCloudType) {
+                case SENSOR_MSG_POINT_CLOUD: {
+                    auto& p = frame.legacy.points[j];
+                    p.x = point.X(); p.y = point.Y(); p.z = point.Z();
+                    break;
+                }
+                case SENSOR_MSG_POINT_CLOUD2_POINTXYZ: {
+                    auto& p = frame.xyz[j];
+                    p.x = point.X(); p.y = point.Y(); p.z = point.Z();
+                    break;
+                }
+                case SENSOR_MSG_POINT_CLOUD2_LIVOXPOINTXYZRTLT: {
+                    auto& p = frame.livox[j];
+                    // Initialize padding too: conversion copies sizeof(PointT) bytes.
+                    std::memset(&p, 0, sizeof(p));
+                    p.x = point.X(); p.y = point.Y(); p.z = point.Z();
+                    p.intensity = frame.intensities[i]; p.tag = 0; p.line = info.line;
+                    p.timestamp = static_cast<double>(frame.stamp.toNSec() + offset);
+                    break;
+                }
+                case livox_laser_simulation_CUSTOM_MSG: {
+                    auto& p = frame.custom.points[j];
+                    p.x = point.X(); p.y = point.Y(); p.z = point.Z();
+                    p.line = info.line; p.tag = 0x10; p.reflectivity = 100;
+                    p.offset_time = offset;
+                    break;
+                }
+            }
+        }
+    }
+    void PublishLoop() {
+        try {
+            FramePtr frame;
+            while (output.Pop(frame)) {
+                if (Stopping()) { spare.Push(std::move(frame)); continue; }
+                sensor_msgs::PointCloud2 message;
+                const auto begin = std::chrono::steady_clock::now();
+                if (owner.publishPointCloudType == SENSOR_MSG_POINT_CLOUD2_POINTXYZ)
+                    pcl::toROSMsg(frame->xyz, message);
+                else if (owner.publishPointCloudType == SENSOR_MSG_POINT_CLOUD2_LIVOXPOINTXYZRTLT)
+                    pcl::toROSMsg(frame->livox, message);
+                const auto converted = std::chrono::steady_clock::now();
+                std_msgs::Header header;
+                header.seq = frame->sequence; header.stamp = frame->stamp;
+                header.frame_id = owner.frameName;
+                if (owner.publishPointCloudType == SENSOR_MSG_POINT_CLOUD) {
+                    frame->legacy.header = header;
+                    owner.rosPointPub.publish(frame->legacy);
+                } else if (owner.publishPointCloudType == livox_laser_simulation_CUSTOM_MSG) {
+                    frame->custom.header = header;
+                    frame->custom.timebase = frame->stamp.toNSec();
+                    frame->custom.point_num = frame->custom.points.size();
+                    owner.rosPointPub.publish(frame->custom);
+                } else {
+                    message.header = header;
+                    owner.rosPointPub.publish(message);
+                }
+                if (frame->visual) owner.scanPub->Publish(*frame->visual);
+                if (owner.profile) {
+                    const auto ms = [](std::chrono::steady_clock::duration d) {
+                        return std::chrono::duration<double, std::milli>(d).count();
+                    };
+                    ROS_INFO_STREAM_THROTTLE(1.0, "LiDAR convert ms=" << ms(converted - begin)
+                        << " publish ms=" << ms(std::chrono::steady_clock::now() - converted));
+                }
+                spare.Push(std::move(frame));
+            }
+        } catch (const std::exception& error) { Failed(error); }
+    }
+};
+
 LivoxPointsPlugin::LivoxPointsPlugin() {}
 
-LivoxPointsPlugin::~LivoxPointsPlugin() {}
+LivoxPointsPlugin::~LivoxPointsPlugin() {
+    stopping = true;
+    stopConnection.reset();
+    if (pipeline) { pipeline->input.Close(); pipeline->spare.Close(); }
+    scanConnection.reset();
+    if (callbackGate) {
+        std::lock_guard<std::mutex> lock(callbackGate->mutex);
+        callbackGate->owner = nullptr;
+        pipeline.reset();
+    } else pipeline.reset();
+}
 
 void convertDataToRotateInfo(const std::vector<std::vector<double>> &datas, std::vector<AviaRotateInfo> &avia_infos) {
     avia_infos.reserve(datas.size());
@@ -40,6 +211,10 @@ void convertDataToRotateInfo(const std::vector<std::vector<double>> &datas, std:
             avia_infos.back().azimuth = data[1] * deg_2_rad;
             avia_infos.back().zenith = data[2] * deg_2_rad - M_PI_2;
             avia_infos.back().line = i % 4;
+            ignition::math::Quaterniond rotation;
+            rotation.Euler(ignition::math::Vector3d(
+                0.0, avia_infos.back().zenith, avia_infos.back().azimuth));
+            avia_infos.back().direction = rotation * ignition::math::Vector3d(1, 0, 0);
         } else {
             ROS_INFO_STREAM("data size is not 3!");
         }
@@ -74,7 +249,7 @@ void LivoxPointsPlugin::Load(gazebo::sensors::SensorPtr _parent, sdf::ElementPtr
 
     raySensor = _parent;
     auto sensor_pose = raySensor->Pose();
-    SendRosTf(sensor_pose, raySensor->ParentName(), raySensor->Name());
+
 
     node = transport::NodePtr(new transport::Node());
     node->Init(raySensor->WorldName());
@@ -83,8 +258,13 @@ void LivoxPointsPlugin::Load(gazebo::sensors::SensorPtr _parent, sdf::ElementPtr
     convertDataToRotateInfo(datas, aviaInfos);
     ROS_INFO_STREAM("scan info size:" << aviaInfos.size());
     maxPointSize = aviaInfos.size();
+    if (maxPointSize == 0) {
+        gzthrow("LiDAR scan pattern contains no valid samples");
+    }
+    workerThreads = sdf->HasElement("worker_threads") ? std::max(1, sdf->Get<int>("worker_threads")) : 4;
+    profile = sdf->HasElement("profile") && sdf->Get<bool>("profile");
 
-    RayPlugin::Load(_parent, sdfPtr);
+    world = physics::get_world(_parent->WorldName());
     laserMsg.mutable_scan()->set_frame(_parent->ParentName());
     parentEntity = world->EntityByName(_parent->ParentName());
     auto physics = world->Physics();
@@ -96,6 +276,9 @@ void LivoxPointsPlugin::Load(gazebo::sensors::SensorPtr _parent, sdf::ElementPtr
     laserCollision->SetShape(rayShape);
     samplesStep = sdfPtr->Get<int>("samples");
     downSample = sdfPtr->Get<int>("downsample");
+    if (samplesStep <= 0) {
+        gzthrow("LiDAR samples must be positive");
+    }
     if (downSample < 1) {
         downSample = 1;
     }
@@ -104,8 +287,11 @@ void LivoxPointsPlugin::Load(gazebo::sensors::SensorPtr _parent, sdf::ElementPtr
 
     publishPointCloudType = sdfPtr->Get<int>("publish_pointcloud_type");
     ROS_INFO_STREAM("publish_pointcloud_type: " << publishPointCloudType);
-    ros::init(argc, argv, curr_scan_topic);
+    if (publishPointCloudType > livox_laser_simulation_CUSTOM_MSG)
+        gzthrow("Unsupported LiDAR publish_pointcloud_type");
+    if (!ros::isInitialized()) ros::init(argc, argv, "livox_simulation", ros::init_options::NoSigintHandler);
     rosNode.reset(new ros::NodeHandle);
+    SendRosTf(sensor_pose, raySensor->ParentName(), raySensor->Name());
     switch (publishPointCloudType) {
         case SENSOR_MSG_POINT_CLOUD:
             rosPointPub = rosNode->advertise<sensor_msgs::PointCloud>(curr_scan_topic, 5);
@@ -123,7 +309,7 @@ void LivoxPointsPlugin::Load(gazebo::sensors::SensorPtr _parent, sdf::ElementPtr
 
     visualize = sdfPtr->Get<bool>("visualize");
 
-    rayShape->RayShapes().reserve(samplesStep / downSample);
+    rayShape->RayShapes().reserve((samplesStep + downSample - 1) / downSample);
     rayShape->Load(sdfPtr);
     rayShape->Init();
     minDist = rangeElem->Get<double>("min");
@@ -133,70 +319,154 @@ void LivoxPointsPlugin::Load(gazebo::sensors::SensorPtr _parent, sdf::ElementPtr
     for (int j = 0; j < samplesStep; j += downSample) {
         int index = j % maxPointSize;
         auto &rotate_info = aviaInfos[index];
-        ignition::math::Quaterniond ray;
-        ray.Euler(ignition::math::Vector3d(0.0, rotate_info.zenith, rotate_info.azimuth));
-        auto axis = offset.Rot() * ray * ignition::math::Vector3d(1.0, 0.0, 0.0);
-        start_point = minDist * axis + offset.Pos() - minDist * axis;
+        const auto axis = offset.Rot() * rotate_info.direction;
+        start_point = offset.Pos();
         end_point = maxDist * axis + offset.Pos();
         rayShape->AddRay(start_point, end_point);
     }
+    for (auto& info : aviaInfos) {
+        const int v = roundf((info.zenith - VerticalAngleMin().Radian()) / VerticalAngleResolution());
+        const int h = roundf((info.azimuth - AngleMin().Radian()) / AngleResolution());
+        if (v >= 0 && h >= 0 && v < VerticalRayCount() && h < RayCount())
+            info.scanIndex = (VerticalRayCount() - v - 1) * RayCount() + h;
+    }
+    const size_t depth = sdf->HasElement("queue_depth") ? std::max(1, sdf->Get<int>("queue_depth")) : 2;
+    parallelQueries = !sdf->HasElement("parallel_queries") || sdf->Get<bool>("parallel_queries");
+    validateQueries = sdf->HasElement("validate_queries") && sdf->Get<bool>("validate_queries");
+    if (parallelQueries) queryScene.reset(new physics::OdeQueryScene(workerThreads));
+    callbackGate = std::make_shared<CallbackGate>();
+    callbackGate->owner = this;
+    pipeline.reset(new Pipeline(*this, depth));
+    auto sensor = std::dynamic_pointer_cast<sensors::RaySensor>(_parent);
+    stopConnection = event::Events::ConnectSigInt([gate=callbackGate]{ gate->shutdown = true; });
+    scanConnection = sensor->LaserShape()->ConnectNewLaserScans([gate=callbackGate]{
+        std::lock_guard<std::mutex> lock(gate->mutex);
+        if (gate->owner) gate->owner->OnNewLaserScans();
+    });
+    sensor->SetActive(true);
+
 }
 
 void LivoxPointsPlugin::OnNewLaserScans() {
-    if (rayShape) {
-        std::vector<std::pair<int, AviaRotateInfo>> points_pair;
-        InitializeRays(points_pair, rayShape);
-        rayShape->Update();
-
-        msgs::Set(laserMsg.mutable_time(), world->SimTime());
-
-        switch (publishPointCloudType) {
-            case SENSOR_MSG_POINT_CLOUD:
-                PublishPointCloud(points_pair);
-                break;
-            case SENSOR_MSG_POINT_CLOUD2_POINTXYZ:
-                PublishPointCloud2XYZ(points_pair);
-                break;
-            case SENSOR_MSG_POINT_CLOUD2_LIVOXPOINTXYZRTLT:
-                PublishPointCloud2XYZRTLT(points_pair);
-                break;
-            case livox_laser_simulation_CUSTOM_MSG:
-                PublishLivoxROSDriverCustomMsg(points_pair);
-                break;
-            default:
-                break;
+    if (stopping || (callbackGate && callbackGate->shutdown) || !rayShape || !pipeline) return;
+    try {
+        using Clock = std::chrono::steady_clock;
+        const auto begin = Clock::now();
+        Pipeline::FramePtr frame;
+        if (!pipeline->spare.Pop(frame)) return;
+        frame->visual.reset();
+        frame->sequence = nextSequence++;
+        PrepareScanPattern(frame->pattern);
+        const auto prepared = Clock::now();
+        auto ode = boost::dynamic_pointer_cast<physics::ODEPhysics>(world->Physics());
+        if (!ode) gzthrow("LiDAR requires ODE");
+        std::vector<ignition::math::Vector3d> directions(frame->pattern.size());
+        for (size_t i=0;i<directions.size();++i) directions[i]=frame->pattern[i].second.direction;
+        physics::OdeQueryScene::Snapshot snapshot;
+        ignition::math::Pose3d sensorPose;
+        std::vector<double> referenceRanges, referenceIntensities;
+        bool usePrivate = parallelQueries;
+        const auto waiting = Clock::now();
+        boost::recursive_mutex::scoped_lock physicsLock(*ode->GetPhysicsUpdateMutex(), boost::defer_lock);
+        // Model removal may hold the physics lock while destroying this plugin.
+        // Let teardown cancel a pending snapshot instead of waiting in a lock cycle.
+        while (!physicsLock.try_lock()) {
+            if (stopping || callbackGate->shutdown) { pipeline->spare.Push(std::move(frame)); return; }
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
+        const auto acquired = Clock::now();
+        const auto sampleTime = world->SimTime();
+        frame->stamp = ros::Time(sampleTime.sec, sampleTime.nsec);
+        sensorPose = parentEntity->WorldPose() * laserCollision->RelativePose();
+        if (usePrivate) {
+            snapshot = queryScene->Capture(ode->GetSpaceId());
+            if (!snapshot.unsupported.empty()) {
+                ROS_WARN_STREAM_THROTTLE(5.0, "LiDAR uses serial ODE for this frame: " << snapshot.unsupported);
+                usePrivate = false;
+            }
+        }
+        if (!usePrivate || validateQueries) {
+            const auto offset = laserCollision->RelativePose();
+            for (size_t i=0;i<directions.size();++i)
+                rayShape->RayShapes()[i]->SetPoints(offset.Pos(),offset.Pos()+maxDist*(offset.Rot()*directions[i]));
+            rayShape->Update();
+            referenceRanges.resize(directions.size()); referenceIntensities.resize(directions.size());
+            for (size_t i=0;i<directions.size();++i) {
+                referenceRanges[i]=rayShape->GetRange(i);
+                referenceIntensities[i]=rayShape->GetRetro(i);
+            }
+        }
+        if (visualize && scanPub && scanPub->HasConnections()) {
+            frame->visual.reset(new msgs::LaserScanStamped);
+            auto* scan = frame->visual->mutable_scan();
+            InitializeScan(scan);
+            msgs::Set(scan->mutable_world_pose(),sensorPose);
+            scan->set_frame(raySensor->ParentName());
+            msgs::Set(frame->visual->mutable_time(), sampleTime);
+        }
+        // Preserve MultiRayShape's actual query extent and range offset. The
+        // legacy custom Init leaves these at Gazebo defaults (not plugin maxDist).
+        const double queryLength = rayShape->GetMaxRange() - rayShape->GetMinRange();
+        const double rangeOffset = rayShape->GetMinRange();
+        physicsLock.unlock();
+        const auto released = Clock::now();
+        if (usePrivate) {
+            queryScene->Intersect(snapshot,sensorPose,directions,queryLength,frame->ranges,frame->intensities);
+            for (auto& range : frame->ranges) range += rangeOffset;
+            if (validateQueries) {
+                size_t mismatches=0;
+                for (size_t i=0;i<directions.size();++i) {
+                    if (!std::isfinite(frame->ranges[i]) || !std::isfinite(referenceRanges[i]) ||
+                        std::abs(frame->ranges[i]-referenceRanges[i])>1e-5 ||
+                        !std::isfinite(frame->intensities[i]) || !std::isfinite(referenceIntensities[i]) ||
+                        std::abs(frame->intensities[i]-referenceIntensities[i])>1e-6) {
+                        if (mismatches++ == 0) ROS_ERROR_STREAM("LiDAR ODE mismatch at " << i
+                            << " private=" << frame->ranges[i] << "/" << frame->intensities[i]
+                            << " original=" << referenceRanges[i] << "/" << referenceIntensities[i]);
+                    }
+                }
+                if (mismatches) {
+                    ROS_ERROR_STREAM("LiDAR query validation failed: " << mismatches << " rays");
+                    stopping=true;
+                    pipeline->spare.Push(std::move(frame));
+                    return;
+                }
+                ROS_INFO_STREAM_THROTTLE(1.0,"LiDAR ODE validation passed for " << directions.size() << " rays");
+            }
+        } else {
+            frame->ranges=std::move(referenceRanges); frame->intensities=std::move(referenceIntensities);
+        }
+        for (auto& range : frame->ranges)
+            if (range>=maxDist || range<=minDist || range<=1e-5) range=0;
+        const auto intersected = Clock::now();
+        pipeline->input.Push(std::move(frame));
+        if (profile) {
+            const auto ms = [](Clock::duration value) {
+                return std::chrono::duration<double, std::milli>(value).count();
+            };
+            ROS_INFO_STREAM_THROTTLE(1.0, "LiDAR wall ms: prepare=" << ms(prepared - begin)
+                << " lock_wait=" << ms(acquired - waiting)
+                << " lock_hold=" << ms(released - acquired)
+                << " private_query=" << ms(intersected - released)
+                << " queue=" << ms(Clock::now() - intersected));
+        }
+    } catch (const std::exception& error) {
+        ROS_ERROR_STREAM("LiDAR compute stopped: " << error.what());
+        stopping = true;
+        pipeline->input.Close(); pipeline->spare.Close();
     }
+
 }
 
-void LivoxPointsPlugin::InitializeRays(std::vector<std::pair<int, AviaRotateInfo>> &points_pair,
-                                       boost::shared_ptr<physics::LivoxOdeMultiRayShape> &ray_shape) {
-    auto &rays = ray_shape->RayShapes();
-    ignition::math::Vector3d start_point, end_point;
-    ignition::math::Quaterniond ray;
-    auto offset = laserCollision->RelativePose();
-    int64_t end_index = currStartIndex + samplesStep;
-    int ray_index = 0;
-    auto ray_size = rays.size();
-    points_pair.clear();
-    points_pair.reserve(rays.size());
-    for (int k = currStartIndex; k < end_index; k += downSample) {
-        auto index = k % maxPointSize;
-        auto &rotate_info = aviaInfos[index];
-        ray.Euler(ignition::math::Vector3d(0.0, rotate_info.zenith, rotate_info.azimuth));
-        auto axis = offset.Rot() * ray * ignition::math::Vector3d(1.0, 0.0, 0.0);
-        start_point = minDist * axis + offset.Pos() - minDist * axis;
-        end_point = maxDist * axis + offset.Pos();
-        if (ray_index < ray_size) {
-            rays[ray_index]->SetPoints(start_point, end_point);
-            points_pair.emplace_back(ray_index, rotate_info);
-        }
-        ray_index++;
+void LivoxPointsPlugin::PrepareScanPattern(std::vector<std::pair<int, AviaRotateInfo>> &points_pair) {
+    const int64_t count = (samplesStep + downSample - 1) / downSample;
+    points_pair.resize(count);
+#pragma omp parallel for num_threads(workerThreads) schedule(static)
+    for (int64_t i = 0; i < count; ++i) {
+        const auto index = (currStartIndex + i * downSample) % maxPointSize;
+        points_pair[i] = std::make_pair(static_cast<int>(i), aviaInfos[index]);
     }
-    currStartIndex += samplesStep;
-    if (currStartIndex > maxPointSize) {
-        currStartIndex -= maxPointSize;
-    }
+    currStartIndex = (currStartIndex + samplesStep) % maxPointSize;
 }
 
 void LivoxPointsPlugin::InitializeScan(msgs::LaserScan *&scan) {
@@ -341,274 +611,6 @@ void LivoxPointsPlugin::SendRosTf(const ignition::math::Pose3d &pose, const std:
     tf.setOrigin(tf::Vector3(pos.X(), pos.Y(), pos.Z()));
     tfBroadcaster->sendTransform(
         tf::StampedTransform(tf, ros::Time::now(), raySensor->ParentName(), raySensor->Name()));
-}
-
-void LivoxPointsPlugin::PublishPointCloud(std::vector<std::pair<int, AviaRotateInfo>> &points_pair) {
-    auto rayCount = RayCount();
-    auto verticalRayCount = VerticalRayCount();
-    auto angle_min = AngleMin().Radian();
-    auto angle_incre = AngleResolution();
-    auto verticle_min = VerticalAngleMin().Radian();
-    auto verticle_incre = VerticalAngleResolution();
-
-    msgs::LaserScan *scan = laserMsg.mutable_scan();
-    InitializeScan(scan);
-    // SendRosTf(parentEntity->WorldPose(), world->Name(), raySensor->ParentName());
-
-    sensor_msgs::PointCloud scan_point;
-    scan_point.header.stamp = ros::Time::now();
-    scan_point.header.frame_id = frameName;
-    scan_point.header.frame_id = "livox";
-    auto &scan_points = scan_point.points;
-    for (auto &pair : points_pair) {
-        int verticle_index = roundf((pair.second.zenith - verticle_min) / verticle_incre);
-        int horizon_index = roundf((pair.second.azimuth - angle_min) / angle_incre);
-        if (verticle_index < 0 || horizon_index < 0) {
-            continue;
-        }
-        if (verticle_index < verticalRayCount && horizon_index < rayCount) {
-            auto index = (verticalRayCount - verticle_index - 1) * rayCount + horizon_index;
-            auto range = rayShape->GetRange(pair.first);
-            auto intensity = rayShape->GetRetro(pair.first);
-            if (range >= maxDist || range <= minDist || range <= 1e-5) {
-                range = 0.0;
-            }
-            scan->set_ranges(index, range);
-            scan->set_intensities(index, intensity);
-
-            auto rotate_info = pair.second;
-            ignition::math::Quaterniond ray;
-            ray.Euler(ignition::math::Vector3d(0.0, rotate_info.zenith, rotate_info.azimuth));
-
-            auto axis = ray * ignition::math::Vector3d(1.0, 0.0, 0.0);
-            auto point = range * axis;
-            scan_points.emplace_back();
-            scan_points.back().x = point.X();
-            scan_points.back().y = point.Y();
-            scan_points.back().z = point.Z();
-        }
-    }
-    rosPointPub.publish(scan_point);
-    ros::spinOnce();
-    if (scanPub && scanPub->HasConnections() && visualize) {
-        scanPub->Publish(laserMsg);
-    }
-}
-
-void LivoxPointsPlugin::PublishPointCloud2XYZ(std::vector<std::pair<int, AviaRotateInfo>> &points_pair) {
-    auto rayCount = RayCount();
-    auto verticalRayCount = VerticalRayCount();
-    auto angle_min = AngleMin().Radian();
-    auto angle_incre = AngleResolution();
-    auto verticle_min = VerticalAngleMin().Radian();
-    auto verticle_incre = VerticalAngleResolution();
-
-    msgs::LaserScan *scan = laserMsg.mutable_scan();
-    InitializeScan(scan);
-
-    sensor_msgs::PointCloud2 scan_point;
-
-    pcl::PointCloud<pcl::PointXYZ> pc;
-    pc.points.resize(points_pair.size());
-    ros::Time timestamp = ros::Time::now();
-    int pt_count = 0;
-#pragma omp parallel for
-    for (int i = 0; i < points_pair.size(); ++i) {
-        std::pair<int, gazebo::AviaRotateInfo> &pair = points_pair[i];
-        int verticle_index = roundf((pair.second.zenith - verticle_min) / verticle_incre);
-        int horizon_index = roundf((pair.second.azimuth - angle_min) / angle_incre);
-        if (verticle_index < 0 || horizon_index < 0) {
-            continue;
-        }
-        if (verticle_index < verticalRayCount && horizon_index < rayCount) {
-            auto index = (verticalRayCount - verticle_index - 1) * rayCount + horizon_index;
-            auto range = rayShape->GetRange(pair.first);
-            auto intensity = rayShape->GetRetro(pair.first);
-            if (range >= maxDist || range <= minDist || range <= 1e-5){
-                range = 0.0;
-            }
-
-            scan->set_ranges(index, range);
-            scan->set_intensities(index, intensity);
-
-            auto rotate_info = pair.second;
-            ignition::math::Quaterniond ray;
-            ray.Euler(ignition::math::Vector3d(0.0, rotate_info.zenith, rotate_info.azimuth));
-            //                auto axis = rotate * ray * math::Vector3(1.0, 0.0, 0.0);
-            //                auto point = range * axis + world_pose.Pos();
-            auto axis = ray * ignition::math::Vector3d(1.0, 0.0, 0.0);
-
-            // if (range < 0.3) {
-            //     ROS_WARN_STREAM("Small pt: range: " << range << ", axis: " << axis);
-            // }
-            auto point = range * axis;
-            pcl::PointXYZ pt;
-            pt.x = point.X();
-            pt.y = point.Y();
-            pt.z = point.Z();
-            // if (pt_count < pc.size() && pt_count > 0)
-#pragma omp critical
-            {
-                pc[pt_count] = pt;
-                ++pt_count;
-            }
-        }
-    }
-    pc.resize(pt_count);
-    pcl::toROSMsg(pc, scan_point);
-    scan_point.header.stamp = timestamp;
-    scan_point.header.frame_id = frameName;
-    rosPointPub.publish(scan_point);
-    // SendRosTf(parentEntity->WorldPose(), world->Name(), raySensor->ParentName());
-    ros::spinOnce();
-    if (scanPub && scanPub->HasConnections() && visualize) {
-        scanPub->Publish(laserMsg);
-    }
-}
-
-void LivoxPointsPlugin::PublishPointCloud2XYZRTLT(std::vector<std::pair<int, AviaRotateInfo>> &points_pair) {
-    auto rayCount = RayCount();
-    auto verticalRayCount = VerticalRayCount();
-    auto angle_min = AngleMin().Radian();
-    auto angle_incre = AngleResolution();
-    auto verticle_min = VerticalAngleMin().Radian();
-    auto verticle_incre = VerticalAngleResolution();
-
-    msgs::LaserScan *scan = laserMsg.mutable_scan();
-    InitializeScan(scan);
-    // SendRosTf(parentEntity->WorldPose(), world->Name(), raySensor->ParentName());
-
-    sensor_msgs::PointCloud2 scan_point;
-
-    pcl::PointCloud<pcl::LivoxPointXyzrtlt> pc;
-    pc.points.reserve(points_pair.size());
-    ros::Time header_timestamp = ros::Time::now();
-    auto header_timestamp_sec_nsec = header_timestamp.toNSec();
-
-    
-    // auto start = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::high_resolution_clock::now().time_since_epoch()).count();
-    for (int i = 0; i < points_pair.size(); ++i) {
-        std::pair<int, AviaRotateInfo> &pair = points_pair[i];
-        int verticle_index = roundf((pair.second.zenith - verticle_min) / verticle_incre);
-        int horizon_index = roundf((pair.second.azimuth - angle_min) / angle_incre);
-        if (verticle_index < 0 || horizon_index < 0) {
-            continue;
-        }
-        if (verticle_index < verticalRayCount && horizon_index < rayCount) {
-            auto index = (verticalRayCount - verticle_index - 1) * rayCount + horizon_index;
-            auto range = rayShape->GetRange(pair.first);
-            auto intensity = rayShape->GetRetro(pair.first);
-            if (range >= maxDist || range <= minDist|| abs(range) <= 1e-5) {
-                range = 0.0;
-            }
-            scan->set_ranges(index, range);
-            scan->set_intensities(index, intensity);
-
-            auto rotate_info = pair.second;
-            ignition::math::Quaterniond ray;
-            ray.Euler(ignition::math::Vector3d(0.0, rotate_info.zenith, rotate_info.azimuth));
-            //                auto axis = rotate * ray * math::Vector3(1.0, 0.0, 0.0);
-            //                auto point = range * axis + world_pose.Pos();
-
-            auto axis = ray * ignition::math::Vector3d(1.0, 0.0, 0.0);
-            auto point = range * axis;
-            pcl::LivoxPointXyzrtlt pt;
-            
-            pt.x = point.X();
-            pt.y = point.Y();
-            pt.z = point.Z();
-            pt.intensity = static_cast<float>(intensity);
-            pt.tag = 0;
-            pt.line = pair.second.line;
-            pt.timestamp = static_cast<double>(1e9/200000*i)+header_timestamp_sec_nsec;    
-
-            pc.push_back(std::move(pt));
-        }
-    }
-    pcl::toROSMsg(pc, scan_point);
-    scan_point.header.stamp = header_timestamp;
-    scan_point.header.frame_id = frameName;
-    rosPointPub.publish(scan_point);
-    ros::spinOnce();
-    if (scanPub && scanPub->HasConnections() && visualize) {
-        scanPub->Publish(laserMsg);
-    }
-}
-
-void LivoxPointsPlugin::PublishLivoxROSDriverCustomMsg(std::vector<std::pair<int, AviaRotateInfo>> &points_pair) {
-    auto rayCount = RayCount();
-    auto verticalRayCount = VerticalRayCount();
-    auto angle_min = AngleMin().Radian();
-    auto angle_incre = AngleResolution();
-    auto verticle_min = VerticalAngleMin().Radian();
-    auto verticle_incre = VerticalAngleResolution();
-
-    msgs::LaserScan *scan = laserMsg.mutable_scan();
-    InitializeScan(scan);
-    // SendRosTf(parentEntity->WorldPose(), world->Name(), raySensor->ParentName());
-
-    sensor_msgs::PointCloud2 scan_point;
-
-    livox_laser_simulation::CustomMsg msg;
-    // msg.header.frame_id = raySensor->ParentName();
-
-    msg.header.frame_id = frameName;
-
-    struct timespec tn; 
-    clock_gettime(CLOCK_REALTIME, &tn);
-
-    msg.timebase = tn.tv_nsec;
-    msg.header.stamp = ros::Time::now();
-    ros::Time timestamp = ros::Time::now();
-    for (int i = 0; i < points_pair.size(); ++i) {
-        std::pair<int, AviaRotateInfo> &pair = points_pair[i];
-        int verticle_index = roundf((pair.second.zenith - verticle_min) / verticle_incre);
-        int horizon_index = roundf((pair.second.azimuth - angle_min) / angle_incre);
-        if (verticle_index < 0 || horizon_index < 0) {
-            continue;
-        }
-        if (verticle_index < verticalRayCount && horizon_index < rayCount) {
-            auto index = (verticalRayCount - verticle_index - 1) * rayCount + horizon_index;
-            auto range = rayShape->GetRange(pair.first);
-            auto intensity = rayShape->GetRetro(pair.first);
-            if (range >= maxDist || range <= minDist || abs(range) <= 1e-5) {
-                range = 0.0;
-            }
-            scan->set_ranges(index, range);
-            scan->set_intensities(index, intensity);
-
-            auto rotate_info = pair.second;
-            ignition::math::Quaterniond ray;
-            ray.Euler(ignition::math::Vector3d(0.0, rotate_info.zenith, rotate_info.azimuth));
-            //                auto axis = rotate * ray * math::Vector3(1.0, 0.0, 0.0);
-            //                auto point = range * axis + world_pose.Pos(); Convert to world coordinate system
-
-            auto axis = ray * ignition::math::Vector3d(1.0, 0.0, 0.0);
-            auto point = range * axis;
-            // pt.intensity = static_cast<float>(intensity);
-            livox_laser_simulation::CustomPoint pt;
-            pt.x = point.X();
-            pt.y = point.Y();
-            pt.z = point.Z();
-            pt.line = pair.second.line;
-            // ROS_INFO_STREAM("offset_time: " << pt.offset_time );
-            pt.tag = 0x10;
-            pt.reflectivity = 100;
-            pt.offset_time = (1e9/200000*i);
-            msg.points.push_back(pt);
-        }
-    }
-    // clock_gettime(CLOCK_REALTIME, &tn);
-    // uint64_t interval = tn.tv_nsec - msg.timebase;
-    // for (int i = 0; i < msg.points.size(); ++i) {
-    //     msg.points[i].offset_time = (float)interval / msg.points.size() * i * 10;
-    // }
-    msg.point_num = msg.points.size();
-    rosPointPub.publish(msg);
-    ros::spinOnce();
-    if (scanPub && scanPub->HasConnections() && visualize) {
-        scanPub->Publish(laserMsg);
-    }
 }
 
 }  // namespace gazebo

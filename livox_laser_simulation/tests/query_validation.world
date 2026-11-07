@@ -1,0 +1,603 @@
+<?xml version="1.0" ?>
+<sdf version="1.6">
+  <world name="default">
+    <physics name="physics" type="ode">
+      <max_step_size>0.001</max_step_size>
+    </physics>
+    <model name="target">
+      <static>true</static>
+      <link name="link">
+        <collision name="box">
+          <pose>5 0 1 0 0 0</pose>
+          <geometry>
+            <box>
+              <size>1 10 10</size>
+            </box>
+          </geometry>
+        </collision>
+      </link>
+    </model>
+    <model name="lidar0">
+      <static>true</static>
+      <link name="link">
+        <sensor name="sensor" type="ray">
+          <pose>0.2 0.1 1 0.1 0.2 0.3</pose>
+          <always_on>true</always_on>
+          <update_rate>10</update_rate>
+          <ray>
+            <scan>
+              <horizontal>
+                <samples>1</samples>
+                <min_angle>0</min_angle>
+                <max_angle>0</max_angle>
+              </horizontal>
+            </scan>
+            <range>
+              <min>0.1</min>
+              <max>40</max>
+              <resolution>0.01</resolution>
+            </range>
+          </ray>
+          <plugin name="gazebo_ros_laser_controller" filename="liblivox_laser_simulation.so">
+            
+			  
+            <ray>
+              
+			  
+              <scan>
+                
+				  
+                <horizontal>
+                  
+				    
+                  <samples>100</samples>
+                  
+				    
+                  <resolution>1</resolution>
+                  
+				    
+                  <min_angle>-3.1415926535897931</min_angle>
+                  
+            
+                  <max_angle>3.1415926535897931</max_angle>
+                  
+				  
+                </horizontal>
+                
+				  
+                <vertical>
+                  
+				    
+                  <samples>50</samples>
+                  
+				    
+                  <resolution>1</resolution>
+                  
+				    
+                  <min_angle>-3.1415926535897931</min_angle>
+                  
+            
+                  <max_angle>3.1415926535897931</max_angle>
+                  
+				  
+                </vertical>
+                
+			  
+              </scan>
+              
+			  
+              <range>
+                
+				  
+                <min>0.1</min>
+                
+				  
+                <max>40</max>
+                
+				  
+                <resolution>1</resolution>
+                
+			  
+              </range>
+              
+			  
+              <noise>
+                
+				  
+                <type>gaussian</type>
+                
+				  
+                <mean>0.0</mean>
+                
+				  
+                <stddev>0.0</stddev>
+                
+			  
+              </noise>
+              
+			  
+            </ray>
+            
+          
+            <visualize>false</visualize>
+            
+		      
+            <samples>4000</samples>
+            
+		      
+            <downsample>2</downsample>
+            
+		      
+            <csv_file_name>mid360-real-centr.csv</csv_file_name>
+            
+          
+            <publish_pointcloud_type>0</publish_pointcloud_type>
+            
+		      
+            <ros_topic>/test/cloud0</ros_topic>
+            
+          
+            <frameName>base_link</frameName>
+            
+        
+            <profile>true</profile>
+            <validate_queries>true</validate_queries>
+          </plugin>
+          
+      
+        </sensor>
+      </link>
+    </model>
+    <model name="lidar1">
+      <static>true</static>
+      <link name="link">
+        <sensor name="sensor" type="ray">
+          <pose>0.2 0.1 1 0.1 0.2 0.3</pose>
+          <always_on>true</always_on>
+          <update_rate>10</update_rate>
+          <ray>
+            <scan>
+              <horizontal>
+                <samples>1</samples>
+                <min_angle>0</min_angle>
+                <max_angle>0</max_angle>
+              </horizontal>
+            </scan>
+            <range>
+              <min>0.1</min>
+              <max>40</max>
+              <resolution>0.01</resolution>
+            </range>
+          </ray>
+          <plugin name="gazebo_ros_laser_controller" filename="liblivox_laser_simulation.so">
+            
+			  
+            <ray>
+              
+			  
+              <scan>
+                
+				  
+                <horizontal>
+                  
+				    
+                  <samples>100</samples>
+                  
+				    
+                  <resolution>1</resolution>
+                  
+				    
+                  <min_angle>-3.1415926535897931</min_angle>
+                  
+            
+                  <max_angle>3.1415926535897931</max_angle>
+                  
+				  
+                </horizontal>
+                
+				  
+                <vertical>
+                  
+				    
+                  <samples>50</samples>
+                  
+				    
+                  <resolution>1</resolution>
+                  
+				    
+                  <min_angle>-3.1415926535897931</min_angle>
+                  
+            
+                  <max_angle>3.1415926535897931</max_angle>
+                  
+				  
+                </vertical>
+                
+			  
+              </scan>
+              
+			  
+              <range>
+                
+				  
+                <min>0.1</min>
+                
+				  
+                <max>40</max>
+                
+				  
+                <resolution>1</resolution>
+                
+			  
+              </range>
+              
+			  
+              <noise>
+                
+				  
+                <type>gaussian</type>
+                
+				  
+                <mean>0.0</mean>
+                
+				  
+                <stddev>0.0</stddev>
+                
+			  
+              </noise>
+              
+			  
+            </ray>
+            
+          
+            <visualize>false</visualize>
+            
+		      
+            <samples>4000</samples>
+            
+		      
+            <downsample>2</downsample>
+            
+		      
+            <csv_file_name>mid360-real-centr.csv</csv_file_name>
+            
+          
+            <publish_pointcloud_type>1</publish_pointcloud_type>
+            
+		      
+            <ros_topic>/test/cloud1</ros_topic>
+            
+          
+            <frameName>base_link</frameName>
+            
+        
+            <profile>true</profile>
+            <validate_queries>true</validate_queries>
+          </plugin>
+          
+      
+        </sensor>
+      </link>
+    </model>
+    <model name="lidar2">
+      <static>true</static>
+      <link name="link">
+        <sensor name="sensor" type="ray">
+          <pose>0.2 0.1 1 0.1 0.2 0.3</pose>
+          <always_on>true</always_on>
+          <update_rate>10</update_rate>
+          <ray>
+            <scan>
+              <horizontal>
+                <samples>1</samples>
+                <min_angle>0</min_angle>
+                <max_angle>0</max_angle>
+              </horizontal>
+            </scan>
+            <range>
+              <min>0.1</min>
+              <max>40</max>
+              <resolution>0.01</resolution>
+            </range>
+          </ray>
+          <plugin name="gazebo_ros_laser_controller" filename="liblivox_laser_simulation.so">
+            
+			  
+            <ray>
+              
+			  
+              <scan>
+                
+				  
+                <horizontal>
+                  
+				    
+                  <samples>100</samples>
+                  
+				    
+                  <resolution>1</resolution>
+                  
+				    
+                  <min_angle>-3.1415926535897931</min_angle>
+                  
+            
+                  <max_angle>3.1415926535897931</max_angle>
+                  
+				  
+                </horizontal>
+                
+				  
+                <vertical>
+                  
+				    
+                  <samples>50</samples>
+                  
+				    
+                  <resolution>1</resolution>
+                  
+				    
+                  <min_angle>-3.1415926535897931</min_angle>
+                  
+            
+                  <max_angle>3.1415926535897931</max_angle>
+                  
+				  
+                </vertical>
+                
+			  
+              </scan>
+              
+			  
+              <range>
+                
+				  
+                <min>0.1</min>
+                
+				  
+                <max>40</max>
+                
+				  
+                <resolution>1</resolution>
+                
+			  
+              </range>
+              
+			  
+              <noise>
+                
+				  
+                <type>gaussian</type>
+                
+				  
+                <mean>0.0</mean>
+                
+				  
+                <stddev>0.0</stddev>
+                
+			  
+              </noise>
+              
+			  
+            </ray>
+            
+          
+            <visualize>false</visualize>
+            
+		      
+            <samples>4000</samples>
+            
+		      
+            <downsample>2</downsample>
+            
+		      
+            <csv_file_name>mid360-real-centr.csv</csv_file_name>
+            
+          
+            <publish_pointcloud_type>2</publish_pointcloud_type>
+            
+		      
+            <ros_topic>/test/cloud2</ros_topic>
+            
+          
+            <frameName>base_link</frameName>
+            
+        
+            <profile>true</profile>
+            <validate_queries>true</validate_queries>
+          </plugin>
+          
+      
+        </sensor>
+      </link>
+    </model>
+    <model name="lidar3">
+      <static>true</static>
+      <link name="link">
+        <sensor name="sensor" type="ray">
+          <pose>0.2 0.1 1 0.1 0.2 0.3</pose>
+          <always_on>true</always_on>
+          <update_rate>10</update_rate>
+          <ray>
+            <scan>
+              <horizontal>
+                <samples>1</samples>
+                <min_angle>0</min_angle>
+                <max_angle>0</max_angle>
+              </horizontal>
+            </scan>
+            <range>
+              <min>0.1</min>
+              <max>40</max>
+              <resolution>0.01</resolution>
+            </range>
+          </ray>
+          <plugin name="gazebo_ros_laser_controller" filename="liblivox_laser_simulation.so">
+            
+			  
+            <ray>
+              
+			  
+              <scan>
+                
+				  
+                <horizontal>
+                  
+				    
+                  <samples>100</samples>
+                  
+				    
+                  <resolution>1</resolution>
+                  
+				    
+                  <min_angle>-3.1415926535897931</min_angle>
+                  
+            
+                  <max_angle>3.1415926535897931</max_angle>
+                  
+				  
+                </horizontal>
+                
+				  
+                <vertical>
+                  
+				    
+                  <samples>50</samples>
+                  
+				    
+                  <resolution>1</resolution>
+                  
+				    
+                  <min_angle>-3.1415926535897931</min_angle>
+                  
+            
+                  <max_angle>3.1415926535897931</max_angle>
+                  
+				  
+                </vertical>
+                
+			  
+              </scan>
+              
+			  
+              <range>
+                
+				  
+                <min>0.1</min>
+                
+				  
+                <max>40</max>
+                
+				  
+                <resolution>1</resolution>
+                
+			  
+              </range>
+              
+			  
+              <noise>
+                
+				  
+                <type>gaussian</type>
+                
+				  
+                <mean>0.0</mean>
+                
+				  
+                <stddev>0.0</stddev>
+                
+			  
+              </noise>
+              
+			  
+            </ray>
+            
+          
+            <visualize>false</visualize>
+            
+		      
+            <samples>4000</samples>
+            
+		      
+            <downsample>2</downsample>
+            
+		      
+            <csv_file_name>mid360-real-centr.csv</csv_file_name>
+            
+          
+            <publish_pointcloud_type>3</publish_pointcloud_type>
+            
+		      
+            <ros_topic>/test/cloud3</ros_topic>
+            
+          
+            <frameName>base_link</frameName>
+            
+        
+            <profile>true</profile>
+            <validate_queries>true</validate_queries>
+          </plugin>
+          
+      
+        </sensor>
+      </link>
+    </model>
+    <model name="room">
+      <static>true</static>
+      <pose>0 0 0 0.1 0.2 0.3</pose>
+      <link name="link">
+        <collision name="collision">
+          <laser_retro>23</laser_retro>
+          <geometry>
+            <mesh>
+              <uri>query_room.stl</uri>
+            </mesh>
+          </geometry>
+        </collision>
+      </link>
+    </model>
+    <model name="sphere">
+      <static>true</static>
+      <pose>0 3 2 0 0 0</pose>
+      <link name="link">
+        <collision name="collision">
+          <laser_retro>23</laser_retro>
+          <geometry>
+            <sphere>
+              <radius>1</radius>
+            </sphere>
+          </geometry>
+        </collision>
+      </link>
+    </model>
+    <model name="cylinder">
+      <static>true</static>
+      <pose>-3 0 2 0.4 0.2 0</pose>
+      <link name="link">
+        <collision name="collision">
+          <laser_retro>23</laser_retro>
+          <geometry>
+            <cylinder>
+              <radius>1</radius>
+              <length>3</length>
+            </cylinder>
+          </geometry>
+        </collision>
+      </link>
+    </model>
+    <model name="floor">
+      <static>true</static>
+      <pose>0 0 -2 0 0 0</pose>
+      <link name="link">
+        <collision name="collision">
+          <laser_retro>23</laser_retro>
+          <geometry>
+            <plane>
+              <normal>0 0 1</normal>
+              <size>100 100</size>
+            </plane>
+          </geometry>
+        </collision>
+      </link>
+    </model>
+  </world>
+</sdf>

@@ -15,6 +15,8 @@ find_package(catkin REQUIRED COMPONENTS
 
 find_package(gazebo REQUIRED)
 find_package(PCL REQUIRED)
+find_package(OpenMP REQUIRED)
+find_package(Threads REQUIRED)
 include_directories(${GAZEBO_INCLUDE_DIRS})
 add_message_files(FILES
     CustomPoint.msg
@@ -46,7 +48,18 @@ catkin_package(
         CATKIN_DEPENDS tf
 )
 
-add_library(livox_laser_simulation SHARED src/livox_points_plugin.cpp src/livox_ode_multiray_shape.cpp)
-target_link_libraries(livox_laser_simulation ${catkin_LIBRARIES} RayPlugin)
-target_link_libraries(livox_laser_simulation libprotobuf.so.9)
+add_library(livox_laser_simulation SHARED src/livox_points_plugin.cpp src/livox_ode_multiray_shape.cpp src/ode_query_scene.cpp)
+target_link_libraries(livox_laser_simulation ${catkin_LIBRARIES} RayPlugin ${CMAKE_THREAD_LIBS_INIT})
+target_link_libraries(livox_laser_simulation ${PROTOBUF_LIBRARIES})
+add_dependencies(livox_laser_simulation ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 target_compile_options(livox_laser_simulation PRIVATE -Wno-deprecated-declarations)
+
+set_property(TARGET livox_laser_simulation APPEND_STRING PROPERTY COMPILE_FLAGS " ${OpenMP_CXX_FLAGS}")
+set_property(TARGET livox_laser_simulation APPEND_STRING PROPERTY LINK_FLAGS " ${OpenMP_CXX_FLAGS}")
+
+if(CATKIN_ENABLE_TESTING)
+  add_executable(bounded_queue_test tests/bounded_queue_test.cpp)
+  target_link_libraries(bounded_queue_test ${CMAKE_THREAD_LIBS_INIT})
+  add_test(NAME bounded_queue_test COMMAND bounded_queue_test)
+  set_tests_properties(bounded_queue_test PROPERTIES TIMEOUT 10)
+endif()

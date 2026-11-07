@@ -1,0 +1,39 @@
+{
+  "original": {
+    "frames": 606,
+    "receive_hz": 101.05601150099208,
+    "simulation_time_per_wall_second": 38.82655479232992,
+    "sequence_gaps": 0,
+    "points": 20000
+  },
+  "serial-query": {
+    "frames": 692,
+    "receive_hz": 115.31627796718848,
+    "simulation_time_per_wall_second": 2.3887658506835545,
+    "sequence_gaps": 0,
+    "points": 20000,
+    "lock_wait_ms": 0.0002605,
+    "lock_hold_ms": 8.096055,
+    "private_query_ms": 0.008551
+  },
+  "private-1": {
+    "frames": 1249,
+    "receive_hz": 207.9705260702527,
+    "simulation_time_per_wall_second": 92.5233874312497,
+    "sequence_gaps": 0,
+    "points": 20000,
+    "lock_wait_ms": 9.1e-05,
+    "lock_hold_ms": 0.002434,
+    "private_query_ms": 4.38139
+  },
+  "private-4": {
+    "frames": 1919,
+    "receive_hz": 319.6049249075327,
+    "simulation_time_per_wall_second": 93.6377442533443,
+    "sequence_gaps": 0,
+    "points": 20000,
+    "lock_wait_ms": 0.00014,
+    "lock_hold_ms": 0.0029259999999999998,
+    "private_query_ms": 2.55499
+  }
+}
