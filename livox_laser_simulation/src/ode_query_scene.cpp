@@ -104,7 +104,7 @@ struct OdeQueryScene::Impl {
         for (int i=0;i<count;++i) workers.emplace_back(new Worker);
     }
     void CaptureGeom(dGeomID geom, Snapshot& snapshot, const ignition::math::Pose3d& transform = {}) {
-        if (!dGeomIsEnabled(geom)) return;
+        if (!geom || !dGeomIsEnabled(geom)) return;
         if (dGeomIsSpace(geom)) {
             const auto space = reinterpret_cast<dSpaceID>(geom);
             for (int i=0; i<dSpaceGetNumGeoms(space); ++i) CaptureGeom(dSpaceGetGeom(space,i), snapshot, transform);
